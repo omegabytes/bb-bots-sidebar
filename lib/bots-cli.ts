@@ -9,6 +9,7 @@ const USAGE = `bb bots list [--json] [--limit 1-100] [--offset N]
 bb bots message <bot-id-or-exact-name> <message> [--thread <conversation-id>] [--json]
 
 Messages go to the bot's first conversation by default and queue while it is busy.
+A bot with no conversation gets a new one, started with the message.
 --thread targets a conversation belonging to that bot (for replies).
 Sender identity comes from the invoking BB thread; there is no --from override.
 Quote names/messages containing spaces. Use -- before positional values beginning with --.
@@ -58,6 +59,8 @@ function recipient(bots: BotMetadata[], selector: string) {
 }
 
 type Sender = { threadId: string; bot: BotMetadata | null } | null;
+type MessageInput = [{ type: "text"; text: string; mentions: [] }];
+export type StartConversation = (bot: BotMetadata, senderThreadId: string | null, input: MessageInput) => Promise<{ threadId: string }>;
 export function frameBotMessage(sender: Sender, message: string): string {
   const senderLabel = sender?.bot ? printable(sender.bot.name).replace(/[\\`*_{}\[\]()<>#+.!|~-]/g, (character) => `\\${character}`) : sender ? "BB agent" : "CLI caller";
   const from = sender?.bot
@@ -81,12 +84,12 @@ export function frameBotMessage(sender: Sender, message: string): string {
 }
 
 // The default recipient is the sidebar's first conversation that is not completed.
-export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: (threadId: string, persist?: boolean) => Promise<string | null>, completionRecords: () => ReadonlyMap<string, CompletionRecord> = () => new Map()) {
+export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: (threadId: string, persist?: boolean) => Promise<string | null>, completionRecords: () => ReadonlyMap<string, CompletionRecord> = () => new Map(), startConversation?: StartConversation) {
   bb.cli.register({
     name: "bots", summary: "List bots and send attributed asynchronous messages to their conversations",
     commands: [
       { name: "list", summary: "List bot IDs, activity, visibility, and owned/joined project names without private state", usage: "bb bots list [--json] [--limit 1-100] [--offset N]" },
-      { name: "message", summary: "Message a bot's first conversation, or reply to one of its conversations; queues while busy", usage: "bb bots message <bot-id-or-exact-name> <message> [--thread <conversation-id>] [--json]" },
+      { name: "message", summary: "Message a bot's first conversation (starting one if needed), or reply to one of its conversations; queues while busy", usage: "bb bots message <bot-id-or-exact-name> <message> [--thread <conversation-id>] [--json]" },
     ],
     async run(argv, ctx) {
       try {
@@ -122,7 +125,14 @@ export function registerBotsCli(bb: BbPluginApi, store: BotStore, resolveOwner: 
         if (!message || message.length > MESSAGE_MAX_CHARS) throw new Error(`Message must contain 1-${MESSAGE_MAX_CHARS} characters`);
         const bot = recipient(store.list(), selector);
         const threadId = options.threadId ?? mainConversationId((await listBotConversations(bb, bot, resolveOwner)).rows.map(toCompletionThread), bot.threadOrder, completionRecords()) ?? undefined;
-        if (!threadId) throw new Error("This bot has no visible conversation. Open one in the sidebar first, or choose a bound conversation with --thread.");
+        if (!threadId) {
+          if (!startConversation) throw new Error("This bot has no visible conversation. Open one in the sidebar first, or choose a bound conversation with --thread.");
+          const sender = await resolveSender(ctx);
+          ctx.signal?.throwIfAborted();
+          const started = await startConversation(bot, sender?.threadId ?? null, [{ type: "text", text: frameBotMessage(sender, message), mentions: [] }]);
+          const receipt = { botId: bot.id, threadId: started.threadId, delivery: "started" as const };
+          return { exitCode: 0, stdout: options.json ? JSON.stringify(receipt) : `Started a new conversation ${started.threadId} for ${printable(bot.name)} (${bot.id}) with this message. This confirms delivery acceptance, not a reply.` };
+        }
         if (ctx.threadId === threadId) throw new Error("Cannot message the current conversation. Choose another bot or conversation.");
         ctx.signal?.throwIfAborted();
         const thread = await bb.sdk.threads.get({ threadId });

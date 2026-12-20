@@ -8,6 +8,9 @@ import { memoryFacts, mutateStateDocument } from "./lib/state-actions";
 import { createLegacyImporter } from "./lib/migrate-bots";
 import { browseProjectDirectory, createWorkProject } from "./lib/project-creation";
 import { registerBotsCli } from "./lib/bots-cli";
+import { worktreeLaunchEnvironment } from "./lib/worktree-launch";
+
+type ConversationStartRequest = Omit<Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0], "prompt"> & { input: NonNullable<Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0]["input"]> };
 import { createWorkflowRuns } from "./lib/workflow-runs-server";
 import { handoffSourceFromText, handoffSourceThreadId } from "./lib/handoff-source";
 import { registerBotMentions } from "./lib/bot-mentions";
@@ -286,7 +289,46 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.events.on("thread.created", async ({ thread }) => { await routeNewThread(thread, true, handoffSourceFromText(thread.titleFallback)); });
 
-  registerBotsCli(bb, store, resolveOwner, completion.records);
+  async function startConversation(botId: string, request: ConversationStartRequest, makeMain?: boolean) {
+    if (request.projectId !== await personalProjectId()) await updateProjectRole(botId, "join", request.projectId);
+    return serial(botId, async () => {
+      const bot = await state.prepare(botId);
+      await validateConversationProject(bot, request.projectId);
+      const token = randomUUID(); store.stageStart(token, botId, request.projectId);
+      const thread = await bb.sdk.threads.spawn({ ...request, input: [...request.input, { type: "text", text: `[bb-bot-start:${token}]\nThis conversation belongs to bot ${bot.name}. Its identity and memory are embedded and managed by bot_read_state / bot_update_state, not files in the working directory.`, mentions: [], visibility: "agent-only" }] });
+      store.bind(thread.id, botId); store.cancelStart(token);
+      if (makeMain || !store.require(botId).mainThreadId) { const latest = store.require(botId); store.save({ ...latest, mainThreadId: thread.id, updatedAt: nextTimestamp(latest.updatedAt) }); }
+      publish(); return { threadId: thread.id };
+    });
+  }
+  // A message to a bot with no conversation starts one: owned project, then joined, then the sender's.
+  async function autoStartRequest(bot: BotMetadata, senderProjectId: string | null): Promise<Omit<ConversationStartRequest, "input">> {
+    const personalId = await personalProjectId();
+    const work = new Set((await bb.sdk.projects.list()).filter((project) => project.kind === "standard" && project.id !== bot.legacyHomeProjectId && !store.list().some((other) => other.legacyHomeProjectId === project.id)).map((project) => project.id));
+    const owned = new Set(store.ownedProjects(bot.id));
+    const projectId = bot.linkedProjectIds.find((id) => owned.has(id) && work.has(id)) ?? bot.linkedProjectIds.find((id) => work.has(id))
+      ?? (senderProjectId && work.has(senderProjectId) ? senderProjectId : null) ?? personalId;
+    if (!projectId) throw new Error("BB’s personal project is not available, so no conversation could be started for this bot.");
+    const execution = bot.launchPreset?.execution;
+    return {
+      projectId,
+      // Never the shared checkout: another thread may hold it (HTTP 409 on branch checkout).
+      environment: projectId === personalId ? { type: "host", hostId: bot.hostId, workspace: { type: "personal" } } : worktreeLaunchEnvironment(bot.hostId),
+      // No preset: omit execution so bb applies the project's defaults.
+      ...(execution ? {
+        providerId: execution.providerId, model: execution.model, reasoningLevel: execution.reasoningLevel,
+        ...(execution.serviceTier === undefined ? {} : { serviceTier: execution.serviceTier }),
+        ...(execution.permissionMode === null ? {} : { permissionMode: execution.permissionMode }),
+        executionInputSources: { providerId: "explicit", model: "explicit", reasoningLevel: "explicit", ...(execution.permissionMode === null ? {} : { permissionMode: "explicit" }), ...(execution.serviceTier === undefined ? {} : { serviceTier: "explicit" }) },
+      } : {}),
+    };
+  }
+
+  registerBotsCli(bb, store, resolveOwner, completion.records, async (bot, senderThreadId, input) => {
+    const sender = senderThreadId ? await bb.sdk.threads.get({ threadId: senderThreadId }) : null;
+    const request = await autoStartRequest(bot, sender?.projectId ?? null);
+    return startConversation(bot.id, { ...request, input, ...(senderThreadId ? { senderThreadId } : {}) });
+  });
   registerBotMentions(bb, store);
 
   bb.rpc.register(rpcContract, {
@@ -344,18 +386,7 @@ export default async function plugin(bb: BbPluginApi) {
       const latest = store.require(botId);
       const next = store.save({ ...latest, mainThreadId: threadId, updatedAt: nextTimestamp(latest.updatedAt) }); publish(); return next;
     }),
-    conversation_create: async ({ botId, request, makeMain }) => {
-      if (request.projectId !== await personalProjectId()) await updateProjectRole(botId, "join", request.projectId);
-      return serial(botId, async () => {
-        const bot = await state.prepare(botId);
-        await validateConversationProject(bot, request.projectId);
-        const token = randomUUID(); store.stageStart(token, botId, request.projectId);
-        const thread = await bb.sdk.threads.spawn({ ...request, input: [...request.input, { type: "text", text: `[bb-bot-start:${token}]\nThis conversation belongs to bot ${bot.name}. Its identity and memory are embedded and managed by bot_read_state / bot_update_state, not files in the working directory.`, mentions: [], visibility: "agent-only" }] });
-        store.bind(thread.id, botId); store.cancelStart(token);
-        if (makeMain || !store.require(botId).mainThreadId) { const latest = store.require(botId); store.save({ ...latest, mainThreadId: thread.id, updatedAt: nextTimestamp(latest.updatedAt) }); }
-        publish(); return { threadId: thread.id };
-      });
-    },
+    conversation_create: ({ botId, request, makeMain }) => startConversation(botId, request, makeMain),
     conversation_fork: async ({ botId, sourceThreadId, request }) => serial(botId, async () => {
       const bot = await state.prepare(botId);
       const source = await bb.sdk.threads.get({ threadId: sourceThreadId });

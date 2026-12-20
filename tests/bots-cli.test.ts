@@ -63,8 +63,10 @@ describe("bots CLI", () => {
     for (const argv of [["message",b.id,"Hi","--thread",a.id],["message","missing","Hi"],["message",b.id," "],["message",b.id,"x".repeat(12001)],["list","--limit","101"],["message",b.id,"Hi","--from",a.id]]) expect((await run(argv)).exitCode).toBe(1);
     expect((await run(["message",b.id,"Hi"],{threadId:b.id})).exitCode).toBe(1);
     expect((await run(["message",b.id,"Hi"],{threadId:"missing"})).exitCode).toBe(1);
+    // An archived-only bot has no visible conversation, so a message starts a new one.
     host.threads.set(b.id,makeThreadResponse({id:b.id,archivedAt:1}));
-    expect((await run(["message",b.id,"Hi"])).exitCode).toBe(1);
+    expect((await run(["message",b.id,"Hi"])).exitCode).toBe(0);
+    expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
     expect(send).not.toHaveBeenCalled();
   });
   it("honors literal option-like messages after -- and cancellation",async () => {
@@ -113,8 +115,30 @@ it("rejects duplicate names and empty conversation lists without routing side ef
   expect((await run(["message",a.name,"Hi"])).stderr).toContain("Several bots");
   host.store.save({...host.store.require(b.id),mainThreadId:null});
   host.threads.delete(b.id);
-  expect((await run(["message",b.id,"Hi"])).stderr).toContain("no visible conversation");
+  const result = await run(["message",b.id,"Hi","--json"],{threadId:a.id});
+  expect(result.exitCode).toBe(0);
+  const started = JSON.parse(result.stdout!);
+  expect(started).toMatchObject({botId:b.id,delivery:"started"});
   expect(send).not.toHaveBeenCalled();
+  // No owned or joined project: start in the sender's project, in a fresh worktree, as a member.
+  const spawned = host.harness.inspection.sdk.callsTo("threads.spawn")[0]?.[0] as {projectId:string;senderThreadId:string;environment:unknown;providerId?:string;input:{text:string}[]};
+  expect(spawned).toMatchObject({projectId:"project",senderThreadId:a.id,environment:{type:"host",workspace:{type:"managed-worktree"}}});
+  expect(spawned.providerId).toBeUndefined();
+  expect(spawned.input[0]!.text).toContain("Hi");
+  expect(spawned.input[0]!.text).toContain(`--thread '${a.id}'`);
+  expect(host.store.owner(started.threadId)).toBe(b.id);
+  expect(host.store.require(b.id).mainThreadId).toBe(started.threadId);
+  expect(host.store.require(b.id).linkedProjectIds).toContain("project");
+  expect(host.store.projectOwner("project")?.botId).not.toBe(b.id);
+});
+it("auto-starts in the bot's owned project and launch preset before the sender's project",async () => {
+  const host = await backend([project(), project("owned")]); hosts.push(host);
+  const a = await host.create("Atlas"), b = await host.create("Beryl");
+  host.threads.set(a.id, makeThreadResponse({ id: a.id, projectId: "project" })); host.store.bind(a.id, a.id);
+  host.store.changeProjectRole(b.id,"owned","own");
+  host.store.save({...host.store.require(b.id),launchPreset:{execution:{providerId:"pi",model:"m",reasoningLevel:"high",permissionMode:null},workspace:"checkout",initialPrompt:""}});
+  expect((await host.harness.behavior.runCli(["message",b.id,"Hi"],{threadId:a.id})).exitCode).toBe(0);
+  expect(host.harness.inspection.sdk.callsTo("threads.spawn")[0]?.[0]).toMatchObject({projectId:"owned",providerId:"pi",model:"m",executionInputSources:{providerId:"explicit",model:"explicit"}});
 });
 it("routes default messages to the first ordered root instead of the legacy main", async () => {
   const { host, b, run } = await setup();
